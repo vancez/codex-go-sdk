@@ -19,10 +19,41 @@ import (
 	"github.com/fanwenlin/codex-go-sdk/types"
 )
 
-type rpcError struct {
+// RPCError represents a JSON-RPC error returned by the Codex app server.
+type RPCError struct {
 	Code    int             `json:"code,omitempty"`
 	Message string          `json:"message,omitempty"`
 	Data    json.RawMessage `json:"data,omitempty"`
+}
+
+// Error implements error.
+func (e *RPCError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("app server error (%d): %s", e.Code, e.Message)
+}
+
+// ErrNoActiveTurn indicates a steer request could not be applied because no
+// matching active turn is currently running on the thread.
+var ErrNoActiveTurn = errors.New("no active turn to steer")
+
+// IsNoActiveTurnError reports whether err indicates that no matching active turn
+// was available to steer (including JSON-RPC invalid request -32600 rejections).
+func IsNoActiveTurnError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrNoActiveTurn) {
+		return true
+	}
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code == -32600 {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "no active turn") ||
+		strings.Contains(lower, "expected active turn id")
 }
 
 type rpcEnvelope struct {
@@ -30,7 +61,7 @@ type rpcEnvelope struct {
 	Method string          `json:"method,omitempty"`
 	Params json.RawMessage `json:"params,omitempty"`
 	Result json.RawMessage `json:"result,omitempty"`
-	Error  *rpcError       `json:"error,omitempty"`
+	Error  *RPCError       `json:"error,omitempty"`
 }
 
 type appEvent struct {
@@ -71,6 +102,9 @@ type AppServerExec struct {
 	knownThreadsMu sync.Mutex
 	knownThreads   map[string]struct{}
 
+	activeTurnsMu sync.RWMutex
+	activeTurns   map[string]string
+
 	closeOnce sync.Once
 	closed    atomic.Bool
 }
@@ -103,6 +137,7 @@ func NewAppServerExec(
 		pending:        make(map[int64]chan rpcEnvelope),
 		subs:           make(map[chan appEvent]struct{}),
 		knownThreads:   make(map[string]struct{}),
+		activeTurns:    make(map[string]string),
 	}
 }
 
@@ -299,6 +334,100 @@ func (a *AppServerExec) forgetKnownThread(threadID string) {
 	a.knownThreadsMu.Lock()
 	delete(a.knownThreads, threadID)
 	a.knownThreadsMu.Unlock()
+	a.clearActiveTurn(threadID, "")
+}
+
+func (a *AppServerExec) setActiveTurn(threadID string, turnID string) {
+	threadID = strings.TrimSpace(threadID)
+	turnID = strings.TrimSpace(turnID)
+	if threadID == "" || turnID == "" {
+		return
+	}
+	a.activeTurnsMu.Lock()
+	if a.activeTurns == nil {
+		a.activeTurns = make(map[string]string)
+	}
+	a.activeTurns[threadID] = turnID
+	a.activeTurnsMu.Unlock()
+}
+
+func (a *AppServerExec) clearActiveTurn(threadID string, turnID string) {
+	threadID = strings.TrimSpace(threadID)
+	turnID = strings.TrimSpace(turnID)
+	if threadID == "" {
+		return
+	}
+	a.activeTurnsMu.Lock()
+	if a.activeTurns != nil {
+		if turnID == "" || a.activeTurns[threadID] == turnID {
+			delete(a.activeTurns, threadID)
+		}
+	}
+	a.activeTurnsMu.Unlock()
+}
+
+// ActiveTurnID returns the currently tracked active turn ID for threadID, or
+// empty string if no turn is active.
+func (a *AppServerExec) ActiveTurnID(threadID string) string {
+	threadID = strings.TrimSpace(threadID)
+	if a == nil || threadID == "" {
+		return ""
+	}
+	a.activeTurnsMu.RLock()
+	defer a.activeTurnsMu.RUnlock()
+	return a.activeTurns[threadID]
+}
+
+// SteerTurn injects new user input into an active turn via the app-server
+// turn/steer RPC. Returns an error wrapping ErrNoActiveTurn if no active turn
+// is running or the server rejects the steer with JSON-RPC -32600.
+func (a *AppServerExec) SteerTurn(
+	ctx context.Context,
+	threadID string,
+	expectedTurnID string,
+	inputItems []types.UserInput,
+	images []string,
+) (*types.TurnSteerResponse, error) {
+	threadID = strings.TrimSpace(threadID)
+	expectedTurnID = strings.TrimSpace(expectedTurnID)
+	if threadID == "" || expectedTurnID == "" {
+		return nil, ErrNoActiveTurn
+	}
+	if err := a.ensureStarted(); err != nil {
+		return nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	items := buildInputItems(CodexExecArgs{
+		InputItems: inputItems,
+		Images:     images,
+	})
+	if len(items) == 0 {
+		return nil, errors.New("steer input cannot be empty")
+	}
+
+	result, err := a.call(ctx, "turn/steer", types.TurnSteerParams{
+		ThreadID:       threadID,
+		ExpectedTurnID: expectedTurnID,
+		Input:          items,
+	})
+	if err != nil {
+		if IsNoActiveTurnError(err) {
+			return nil, fmt.Errorf("%w: %w", ErrNoActiveTurn, err)
+		}
+		return nil, err
+	}
+	var resp types.TurnSteerResponse
+	if len(result) > 0 {
+		if unmarshalErr := json.Unmarshal(result, &resp); unmarshalErr != nil {
+			return nil, unmarshalErr
+		}
+	}
+	if resp.TurnID == "" {
+		resp.TurnID = expectedTurnID
+	}
+	return &resp, nil
 }
 
 func (a *AppServerExec) dispatchEvent(event appEvent) {
@@ -352,7 +481,7 @@ func (a *AppServerExec) call(ctx context.Context, method string, params interfac
 		delete(a.pending, id)
 		a.pendingMu.Unlock()
 		if resp.Error != nil {
-			return nil, fmt.Errorf("app server error (%d): %s", resp.Error.Code, resp.Error.Message)
+			return nil, resp.Error
 		}
 		return resp.Result, nil
 	case <-ctx.Done():
@@ -510,7 +639,7 @@ func (a *AppServerExec) failPendingCalls() {
 	a.pendingMu.Unlock()
 
 	envelope := rpcEnvelope{
-		Error: &rpcError{
+		Error: &RPCError{
 			Message: "app server exec is closed",
 		},
 	}
@@ -695,6 +824,8 @@ func (a *AppServerExec) runTurn(args CodexExecArgs, output chan ExecResult) erro
 	if turnID == "" {
 		// If the server did not return a turn id, rely on events to detect completion.
 		a.logf("app server: missing turn id in response")
+	} else {
+		a.setActiveTurn(threadID, turnID)
 	}
 
 	return a.streamTurn(ctx, threadID, turnID, args, output)
@@ -1111,6 +1242,9 @@ func (a *AppServerExec) streamGoalContinuation(
 	goalStatus := goalStatusFromGoal(goal)
 	goalCleared := false
 	activeGoalTurn := false
+	defer func() {
+		a.clearActiveTurn(threadID, turnID)
+	}()
 
 	for {
 		select {
@@ -1137,6 +1271,7 @@ func (a *AppServerExec) streamGoalContinuation(
 			if isTurnStartedEvent(event.Method) && eventMatchesTurn(event, threadID, "") {
 				if id := eventTurnID(event); id != "" {
 					turnID = id
+					a.setActiveTurn(threadID, turnID)
 				}
 				activeGoalTurn = true
 				sawTurn = true
@@ -1154,6 +1289,7 @@ func (a *AppServerExec) streamGoalContinuation(
 				eventMatchesTurn(event, threadID, turnID) &&
 				goalStatus == types.ThreadGoalStatusActive &&
 				!goalCleared {
+				a.clearActiveTurn(threadID, turnID)
 				activeGoalTurn = false
 				turnID = ""
 				continue
@@ -1163,6 +1299,7 @@ func (a *AppServerExec) streamGoalContinuation(
 				return err
 			}
 			if done {
+				a.clearActiveTurn(threadID, turnID)
 				activeGoalTurn = false
 				if goalStatus == types.ThreadGoalStatusActive && !goalCleared {
 					turnID = ""
@@ -1381,6 +1518,8 @@ func (a *AppServerExec) runReview(
 	turnID := extractTurnID(result)
 	if turnID == "" {
 		a.logf("app server: missing review turn id in response")
+	} else {
+		a.setActiveTurn(threadID, turnID)
 	}
 
 	return a.streamTurn(ctx, threadID, turnID, args, output)
@@ -1486,6 +1625,12 @@ func (a *AppServerExec) streamTurn(
 ) error {
 	sub := a.subscribe()
 	defer a.unsubscribe(sub)
+	if turnID != "" {
+		a.setActiveTurn(threadID, turnID)
+	}
+	defer func() {
+		a.clearActiveTurn(threadID, turnID)
+	}()
 
 	state := &turnState{
 		items: make(map[string]map[string]interface{}),
@@ -1511,11 +1656,18 @@ func (a *AppServerExec) streamTurn(
 			if !ok {
 				return finishStreamTurn(interruptPending, ctx.Err())
 			}
+			if isTurnStartedEvent(event.Method) && eventMatchesTurn(event, threadID, turnID) {
+				if id := eventTurnID(event); id != "" {
+					turnID = id
+					a.setActiveTurn(threadID, turnID)
+				}
+			}
 			done, err := a.handleTurnEvent(ctx, event, threadID, turnID, args, state, output)
 			if err != nil {
 				return err
 			}
 			if done {
+				a.clearActiveTurn(threadID, turnID)
 				return finishStreamTurn(interruptPending, ctx.Err())
 			}
 		}

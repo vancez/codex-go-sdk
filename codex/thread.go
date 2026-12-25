@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -37,29 +38,185 @@ type threadUnsubscribeExec interface {
 	UnsubscribeThread(ctx context.Context, threadID string) (*types.ThreadUnsubscribeResponse, error)
 }
 
+type turnSteerExec interface {
+	SteerTurn(
+		ctx context.Context,
+		threadID string,
+		expectedTurnID string,
+		inputItems []types.UserInput,
+		images []string,
+	) (*types.TurnSteerResponse, error)
+}
+
+type activeTurnProvider interface {
+	ActiveTurnID(threadID string) string
+}
+
 var syntheticTurnCounter uint64
 
 // Thread represents a conversation thread with the agent.
 type Thread struct {
 	exec          Exec
 	options       types.CodexOptions
+	mu            sync.RWMutex
 	id            *string
+	activeTurnID  string
 	threadOptions types.ThreadOptions
 }
 
 // ID returns the thread ID. Populated after the first turn starts.
 func (t *Thread) ID() *string {
+	if t == nil {
+		return nil
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	return t.id
+}
+
+func (t *Thread) threadIDString() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.RLock()
+	id := t.id
+	t.mu.RUnlock()
+	if id == nil {
+		return ""
+	}
+	return strings.TrimSpace(*id)
+}
+
+func (t *Thread) setThreadID(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	copyID := id
+	t.mu.Lock()
+	t.id = &copyID
+	t.mu.Unlock()
+}
+
+func (t *Thread) setActiveTurnID(turnID string) {
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return
+	}
+	t.mu.Lock()
+	t.activeTurnID = turnID
+	t.mu.Unlock()
+}
+
+func (t *Thread) clearActiveTurnID() {
+	t.mu.Lock()
+	t.activeTurnID = ""
+	t.mu.Unlock()
+}
+
+// ActiveTurnID returns the currently active turn ID on this thread, or empty
+// string if no turn is active.
+func (t *Thread) ActiveTurnID() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.RLock()
+	turnID := t.activeTurnID
+	id := t.id
+	t.mu.RUnlock()
+	if turnID != "" {
+		return turnID
+	}
+	if id != nil && strings.TrimSpace(*id) != "" {
+		if provider, ok := t.exec.(activeTurnProvider); ok {
+			return strings.TrimSpace(provider.ActiveTurnID(*id))
+		}
+	}
+	return ""
+}
+
+func (t *Thread) trackStreamEvent(event types.ThreadEvent) {
+	switch e := event.(type) {
+	case *types.ThreadStartedEvent:
+		t.setThreadID(e.ThreadId)
+	case *types.TurnStartedEvent:
+		if e.ThreadId != "" {
+			t.setThreadID(e.ThreadId)
+		}
+		if e.TurnId != "" {
+			t.setActiveTurnID(e.TurnId)
+		}
+	case *types.TurnCompletedEvent, *types.TurnFailedEvent:
+		t.clearActiveTurnID()
+	case *types.ThreadErrorEvent:
+		if !e.WillRetry {
+			t.clearActiveTurnID()
+		}
+	}
+}
+
+// Steer injects new user input into the currently active turn via app-server
+// turn/steer. Returns an error wrapping ErrNoActiveTurn if no active turn is
+// running or if the server rejects the steer with JSON-RPC -32600.
+func (t *Thread) Steer(ctx context.Context, input types.Input) (*types.TurnSteerResponse, error) {
+	if t == nil {
+		return nil, ErrNoActiveTurn
+	}
+	threadID := t.threadIDString()
+	expectedTurnID := t.ActiveTurnID()
+	if threadID == "" || expectedTurnID == "" {
+		return nil, ErrNoActiveTurn
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	prompt, images := t.normalizeInput(input)
+	inputItems := t.normalizeInputItems(input)
+	if len(inputItems) == 0 && prompt != "" {
+		inputItems = []types.UserInput{types.NewTextInput(prompt)}
+	}
+
+	if steerer, ok := t.exec.(turnSteerExec); ok {
+		return steerer.SteerTurn(ctx, threadID, expectedTurnID, inputItems, images)
+	}
+
+	items := buildInputItems(CodexExecArgs{
+		Input:      prompt,
+		InputItems: inputItems,
+		Images:     images,
+	})
+	if len(items) == 0 {
+		return nil, fmt.Errorf("steer input cannot be empty")
+	}
+
+	var resp types.TurnSteerResponse
+	err := t.appServerRPCTyped(ctx, "turn/steer", types.TurnSteerParams{
+		ThreadID:       threadID,
+		ExpectedTurnID: expectedTurnID,
+		Input:          items,
+	}, &resp)
+	if err != nil {
+		if IsNoActiveTurnError(err) {
+			return nil, fmt.Errorf("%w: %w", ErrNoActiveTurn, err)
+		}
+		return nil, err
+	}
+	if resp.TurnID == "" {
+		resp.TurnID = expectedTurnID
+	}
+	return &resp, nil
 }
 
 // Unsubscribe removes this SDK connection's subscription to the thread. The
 // app server unloads a thread after its own no-subscriber inactivity period.
 // A later turn transparently resumes the persisted thread.
 func (t *Thread) Unsubscribe(ctx context.Context) (*types.ThreadUnsubscribeResponse, error) {
-	if t == nil || t.id == nil || strings.TrimSpace(*t.id) == "" {
+	threadID := t.threadIDString()
+	if threadID == "" {
 		return &types.ThreadUnsubscribeResponse{Status: types.ThreadUnsubscribeStatusNotLoaded}, nil
 	}
-	threadID := strings.TrimSpace(*t.id)
+	t.clearActiveTurnID()
 	if exec, ok := t.exec.(threadUnsubscribeExec); ok {
 		return exec.UnsubscribeThread(ctx, threadID)
 	}
@@ -188,6 +345,7 @@ func (t *Thread) runStreamedInternal(input types.Input, turnOptions types.TurnOp
 
 	go func() {
 		defer close(events)
+		defer t.clearActiveTurnID()
 		defer func() {
 			if cleanupErr := schemaFile.Cleanup(); cleanupErr != nil {
 				// Log cleanup error but don't fail
@@ -209,9 +367,7 @@ func (t *Thread) runStreamedInternal(input types.Input, turnOptions types.TurnOp
 			if event == nil {
 				continue
 			}
-			if threadStarted, ok := event.(*types.ThreadStartedEvent); ok {
-				t.id = &threadStarted.ThreadId
-			}
+			t.trackStreamEvent(event)
 			select {
 			case events <- event:
 			case <-ctx.Done():
@@ -228,7 +384,7 @@ func (t *Thread) subscribeEvents(ctx context.Context) (chan types.ThreadEvent, e
 	if !ok {
 		return nil, fmt.Errorf("thread event subscription requires app-server transport")
 	}
-	if t.id == nil || strings.TrimSpace(*t.id) == "" {
+	if t.threadIDString() == "" {
 		return nil, fmt.Errorf("thread id required")
 	}
 
@@ -250,9 +406,7 @@ func (t *Thread) subscribeEvents(ctx context.Context) (chan types.ThreadEvent, e
 			if event == nil {
 				continue
 			}
-			if threadStarted, ok := event.(*types.ThreadStartedEvent); ok {
-				t.id = &threadStarted.ThreadId
-			}
+			t.trackStreamEvent(event)
 			select {
 			case events <- event:
 			case <-ctx.Done():
@@ -282,7 +436,7 @@ func (t *Thread) buildExecArgs(
 	turnOptions types.TurnOptions,
 ) CodexExecArgs {
 	options := t.threadOptions
-	threadID := t.id
+	threadID := t.ID()
 	collaborationMode := options.CollaborationMode
 	if turnOptions.CollaborationMode != nil {
 		collaborationMode = turnOptions.CollaborationMode
@@ -515,6 +669,7 @@ func (t *Thread) runReviewCommandStreamed(
 
 	go func() {
 		defer close(events)
+		defer t.clearActiveTurnID()
 		resultChan := reviewer.RunReview(args, types.ReviewStartParams{
 			Target: target,
 		})
@@ -530,9 +685,7 @@ func (t *Thread) runReviewCommandStreamed(
 			if event == nil {
 				continue
 			}
-			if threadStarted, ok := event.(*types.ThreadStartedEvent); ok {
-				t.id = &threadStarted.ThreadId
-			}
+			t.trackStreamEvent(event)
 			select {
 			case events <- event:
 			case <-ctx.Done():
@@ -564,6 +717,7 @@ func (t *Thread) runShellCommandStreamed(
 
 	go func() {
 		defer close(events)
+		defer t.clearActiveTurnID()
 		resultChan := runner.RunShellCommand(args, command)
 		for result := range resultChan {
 			event, eventErr := t.processExecResult(result)
@@ -577,9 +731,7 @@ func (t *Thread) runShellCommandStreamed(
 			if event == nil {
 				continue
 			}
-			if threadStarted, ok := event.(*types.ThreadStartedEvent); ok {
-				t.id = &threadStarted.ThreadId
-			}
+			t.trackStreamEvent(event)
 			select {
 			case events <- event:
 			case <-ctx.Done():
@@ -636,9 +788,7 @@ func (t *Thread) runCompactCommandStreamed(
 				if event == nil {
 					continue
 				}
-				if threadStarted, ok := event.(*types.ThreadStartedEvent); ok {
-					t.id = &threadStarted.ThreadId
-				}
+				t.trackStreamEvent(event)
 				select {
 				case events <- event:
 				case <-ctx.Done():
@@ -733,6 +883,7 @@ func (t *Thread) setActiveGoalStreamed(
 
 		go func() {
 			defer close(events)
+			defer t.clearActiveTurnID()
 			resultChan := runner.RunGoalSet(args, params)
 			for result := range resultChan {
 				event, eventErr := t.processExecResult(result)
@@ -746,9 +897,7 @@ func (t *Thread) setActiveGoalStreamed(
 				if event == nil {
 					continue
 				}
-				if threadStarted, ok := event.(*types.ThreadStartedEvent); ok {
-					t.id = &threadStarted.ThreadId
-				}
+				t.trackStreamEvent(event)
 				select {
 				case events <- event:
 				case <-ctx.Done():
@@ -807,8 +956,8 @@ func (t *Thread) appServerRPCTyped(
 }
 
 func (t *Thread) ensureAppServerThread(ctx context.Context) (string, error) {
-	if t.id != nil && strings.TrimSpace(*t.id) != "" {
-		return *t.id, nil
+	if id := t.threadIDString(); id != "" {
+		return id, nil
 	}
 
 	params := buildThreadStartParams(CodexExecArgs{
@@ -832,7 +981,7 @@ func (t *Thread) ensureAppServerThread(ctx context.Context) (string, error) {
 	if response.Thread.ID == "" {
 		return "", fmt.Errorf("thread/start did not return thread id")
 	}
-	t.id = &response.Thread.ID
+	t.setThreadID(response.Thread.ID)
 	return response.Thread.ID, nil
 }
 

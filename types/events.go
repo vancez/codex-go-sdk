@@ -48,6 +48,42 @@ func (e ThreadStartedEvent) GetType() string {
 type TurnStartedEvent struct {
 	// Type is the event type discriminator
 	Type string `json:"type"`
+	// ThreadId is the identifier of the thread, when supplied by the transport.
+	ThreadId string `json:"threadId,omitempty"`
+	// TurnId is the identifier of the active turn, when supplied by the transport.
+	TurnId string `json:"turnId,omitempty"`
+}
+
+// UnmarshalJSON supports camelCase, snake_case, and nested turn.id fields.
+func (e *TurnStartedEvent) UnmarshalJSON(data []byte) error {
+	var payload struct {
+		Type      string `json:"type"`
+		ThreadID  string `json:"threadId"`
+		ThreadIDS string `json:"thread_id"`
+		TurnID    string `json:"turnId"`
+		TurnIDS   string `json:"turn_id"`
+		Turn      *struct {
+			ID string `json:"id"`
+		} `json:"turn"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return err
+	}
+	e.Type = payload.Type
+	if payload.ThreadID != "" {
+		e.ThreadId = payload.ThreadID
+	} else {
+		e.ThreadId = payload.ThreadIDS
+	}
+	switch {
+	case payload.TurnID != "":
+		e.TurnId = payload.TurnID
+	case payload.TurnIDS != "":
+		e.TurnId = payload.TurnIDS
+	case payload.Turn != nil:
+		e.TurnId = payload.Turn.ID
+	}
+	return nil
 }
 
 // GetType returns the event type discriminator
